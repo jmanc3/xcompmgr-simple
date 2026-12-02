@@ -79,7 +79,6 @@ Picture root_buffer; // the temporary buffer
 Picture root_tile; // holds the desktop wallpaper image
 
 XserverRegion all_damage; // when this is not zero, it means the screen was damaged and we need to redraw
-bool clip_changed; // Seems to be set to true when the bounds of a window has changed
 
 int xfixes_event, xfixes_error;
 int damage_event, damage_error;
@@ -221,20 +220,8 @@ void paint_all(XserverRegion region) {
                                               CPSubwindowMode,
                                               &pa);
         }
-        if (clip_changed) {
-            if (w->border_size) {
-                XFixesDestroyRegion(display, w->border_size);
-                w->border_size = 0;
-            }
-            if (w->extents) {
-                XFixesDestroyRegion(display, w->extents);
-                w->extents = 0;
-            }
-            if (w->border_clip) {
-                XFixesDestroyRegion(display, w->border_clip);
-                w->border_clip = 0;
-            }
-        }
+        // border_size and extents are cached between paints and only built here when missing.
+        // invalidate_client_regions drops them when the window's geometry or shape changes.
         if (w->border_size == 0)
             w->border_size = get_border_size(w);
         if (w->extents == 0)
@@ -276,7 +263,13 @@ void paint_all(XserverRegion region) {
     //
     for (int i = clients.size(); i--;) {
         Client *w = clients[i];
-        XFixesSetPictureClipRegion(display, root_buffer, 0, 0, w->border_clip);
+        // No border_clip means the first loop skipped this window (unmapped, never damaged, off screen...)
+        // so there is nothing to draw and no region to free
+        if (!w->border_clip)
+            continue;
+
+        // Solid windows were already drawn in the first loop. For them all that is left is freeing border_clip.
+        // The other kinds narrow border_clip to their own shape and then draw clipped to that.
 
         if (w->opaqueness == Window_Opaqueness::TRANSPARENT) {
             int x, y, wid, hei;
@@ -324,6 +317,28 @@ void add_damage(XserverRegion damage) {
         all_damage = damage;
 }
 
+// Drops the cached regions of one window so paint_all rebuilds them.
+// Call this whenever the window's position, size, border or shape changes.
+//
+// Both regions only depend on the window they belong to:
+//   border_size = the window's bounding shape, moved to its position on screen
+//   extents     = the window's rectangle including its border
+// Neither one depends on stacking order or on any other window, so a change to one window
+// never requires dropping the regions of another. The one region that _does_ depend on the other windows
+// is border_clip (what is still visible after everything above has been subtracted), and that one
+// is never cached: paint_all builds it and frees it again on every paint.
+//
+void invalidate_client_regions(Client *client) {
+    if (client->border_size) {
+        XFixesDestroyRegion(display, client->border_size);
+        client->border_size = 0;
+    }
+    if (client->extents) {
+        XFixesDestroyRegion(display, client->extents);
+        client->extents = 0;
+    }
+}
+
 void finish_unmap_client(Client *client) {
     client->damaged = 0;
 
@@ -354,7 +369,8 @@ void finish_unmap_client(Client *client) {
         client->border_clip = 0;
     }
 
-    clip_changed = true;
+    // The windows below get repainted because the area this window covered was added to the damage above.
+    // Their cached regions stay valid, because those don't depend on what is on top of them.
 }
 
 Client *get_client_from_window(Window id) {
@@ -412,7 +428,17 @@ void map_win(Window window) {
     client->damaged = 0;
 }
 
+void destroy_win(Window window, bool gone);
+
 void add_client(Window window) {
+    // A window must only ever be in the clients list once, because every event handler acts on the
+    // first entry it finds for a window. A second entry would never hear about the window being
+    // unmapped or destroyed and would keep being painted from its saved pixmap.
+    // We can get here for a window we already track (for example a ReparentNotify for a window that
+    // was reparented from the root to the root), so drop the old entry and start fresh.
+    if (get_client_from_window(window))
+        destroy_win(window, true);
+
     Client *client = new Client;
 
     client->window = window;
@@ -450,26 +476,29 @@ void add_client(Window window) {
 void restack_win(Window moving_window, Window target_window) {
     //  The moving_window wants to be placed in front of the target_window and we shall do just that
     //
-    Client *moving_client = nullptr;
-    for (int i = 0; i < clients.size(); ++i) {
-        moving_client = clients[i];
-        if (moving_client->window == moving_window) {
-            clients.erase(clients.begin() + i);
-            break;
+    // We remember where the client was (old_index) so it can be put back if the target can't be found.
+    // A request to restack a window relative to itself is ignored.
+    size_t old_index = 0;
+    while (old_index < clients.size() && clients[old_index]->window != moving_window)
+        old_index++;
+    if (old_index == clients.size() || target_window == moving_window)
+        return;
+
+    Client *moving_client = clients[old_index];
+    clients.erase(clients.begin() + old_index);
+
+    if (target_window == 0) { // The moving client wants to go to the bottom of the list
+        clients.push_back(moving_client);
+        return;
+    }
+    for (size_t i = 0; i < clients.size(); ++i) {
+        if (clients[i]->window == target_window) {
+            clients.insert(clients.begin() + i, moving_client);
+            return;
         }
     }
-    if (moving_client != nullptr) {
-        if (target_window != 0) {
-            for (int i = 0; i < clients.size(); ++i) {
-                if (clients[i]->window == target_window) {
-                    clients.insert(clients.begin() + i, moving_client);
-                    return;
-                }
-            }
-        } else { // The moving client wants to go to the bottom of the list
-            clients.push_back(moving_client);
-        }
-    }
+    // We don't know the target window, so leave the client where it was
+    clients.insert(clients.begin() + old_index, moving_client);
 }
 
 void configure_client(XConfigureEvent *ce) {
@@ -490,6 +519,12 @@ void configure_client(XConfigureEvent *ce) {
     XserverRegion damage = XFixesCreateRegion(display, nullptr, 0);
     if (client->extents != 0)
         XFixesCopyRegion(display, damage, client->extents);
+
+    // A ConfigureNotify that only restacks the window leaves its cached regions valid,
+    // since they don't depend on stacking order (see invalidate_client_regions)
+    bool geometry_changed = client->attr.x != ce->x || client->attr.y != ce->y
+                            || client->attr.width != ce->width || client->attr.height != ce->height
+                            || client->attr.border_width != ce->border_width;
 
     client->shape_bounds.x -= client->attr.x;
     client->shape_bounds.y -= client->attr.y;
@@ -525,7 +560,9 @@ void configure_client(XConfigureEvent *ce) {
         client->shape_bounds.height = client->attr.height;
     }
 
-    clip_changed = true;
+    // This has to come after the old extents were copied into the damage region above
+    if (geometry_changed)
+        invalidate_client_regions(client);
 }
 
 void circulate_client(XCirculateEvent *ce) {
@@ -533,14 +570,13 @@ void circulate_client(XCirculateEvent *ce) {
 
     if (!client) return;
 
-    Window target_window;
+    // The front of the clients list is the top of the window stack.
+    // Restacking doesn't change the window's geometry or shape, so its cached regions stay valid.
+    clients.erase(std::find(clients.begin(), clients.end(), client));
     if (ce->place == PlaceOnTop)
-        target_window = clients[0]->window;
-    else if (ce->place == PlaceOnBottom)
-        target_window = 0;
-
-    restack_win(client->window, target_window);
-    clip_changed = true;
+        clients.insert(clients.begin(), client);
+    else
+        clients.push_back(client);
 }
 
 void destroy_win(Window window, bool gone) {
@@ -598,7 +634,8 @@ void shape_win(XShapeEvent *se) {
     if (se->kind == ShapeClip || se->kind == ShapeBounding) {
         XserverRegion region0;
         XserverRegion region1;
-        clip_changed = true;
+        // border_size is built from the window's shape, so it has to be rebuilt
+        invalidate_client_regions(client);
 
         region0 = XFixesCreateRegion(display, &client->shape_bounds, 1);
 
@@ -620,8 +657,9 @@ void shape_win(XShapeEvent *se) {
         XFixesUnionRegion(display, region0, region0, region1);
         XFixesDestroyRegion(display, region1);
 
-        /* ask for repaint of the old and new region */
-        paint_all(region0);
+        /* Ask for repaint of the old and new region. It is merged with any other damage
+         * and painted once the event queue has been drained. */
+        add_damage(region0);
     }
 }
 
@@ -632,12 +670,12 @@ int error_handler(Display *dpy, XErrorEvent *ev) {
     return 0;
 }
 
-void expose_root(std::vector<XRectangle *> rectangles) {
+void expose_root(std::vector<XRectangle> &rectangles) {
     // Important:
-    // the first element of a std::vector can be passed to a c function expecting a c list
+    // a std::vector stores its elements contiguously, so .data() can be passed to a c function expecting a c list
     // which would look like XRectangle *list (which is in fact what is done in the original xcompmgr)
     // but we don't want to manually malloc and stuff so we use vectors
-    XserverRegion region = XFixesCreateRegion(display, rectangles[0], rectangles.size());
+    XserverRegion region = XFixesCreateRegion(display, rectangles.data(), rectangles.size());
 
     add_damage(region);
 }
@@ -694,7 +732,9 @@ int main(int argc, char **argv) {
     }
 
     XSetErrorHandler(error_handler);
-    XSynchronize(display, 1); // This is supposed to synchronize "behaviour" but I don't know what that means
+    // Xlib is left in its normal buffered mode, where requests are batched and sent to the server together.
+    // When chasing an X error, XSynchronize(display, 1) makes each error get reported at the call that
+    // caused it, but it turns every request into a round trip, so it should not be left on.
 
     default_screen = XDefaultScreen(display);
     root_window = XRootWindow(display, default_screen);
@@ -745,7 +785,6 @@ int main(int argc, char **argv) {
                                         CPSubwindowMode,
                                         &pa);
     all_damage = 0;
-    clip_changed = true;
 
     // This tells X that we don't want the windows to be displayed automatically and that we are going to composite it ourselves
     XCompositeRedirectSubwindows(display, root_window, CompositeRedirectManual);
@@ -767,7 +806,8 @@ int main(int argc, char **argv) {
     XFree(children);
     XUngrabServer(display);
 
-    std::vector<XRectangle *> root_expose_rects;
+    // The rectangles of the root window expose events received so far, see the Expose case below
+    std::vector<XRectangle> root_expose_rects;
 
     paint_all(0);
 
@@ -802,11 +842,11 @@ int main(int argc, char **argv) {
                     break;
                 case Expose:
                     if (ev.xexpose.window == root_window) {
-                        XRectangle *rect = new XRectangle;
-                        rect->x = ev.xexpose.x;
-                        rect->y = ev.xexpose.y;
-                        rect->width = ev.xexpose.width;
-                        rect->height = ev.xexpose.height;
+                        XRectangle rect;
+                        rect.x = ev.xexpose.x;
+                        rect.y = ev.xexpose.y;
+                        rect.width = ev.xexpose.width;
+                        rect.height = ev.xexpose.height;
                         root_expose_rects.push_back(rect);
 
                         // The count equals the number of expose events left to come so we wait until there are
@@ -852,7 +892,6 @@ int main(int argc, char **argv) {
             paint_all(all_damage);
             XSync(display, false);
             all_damage = 0;
-            clip_changed = false;
         }
     }
 }
